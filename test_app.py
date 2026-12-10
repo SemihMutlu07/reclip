@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -276,6 +277,29 @@ class FileServingPathTests(unittest.TestCase):
                 reclip_app._resolve_download_dir(),
                 os.path.abspath(os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")),
             )
+
+
+class OrphanCleanupTests(unittest.TestCase):
+    def _make(self, directory, name, old):
+        path = os.path.join(directory, name)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        if old:
+            os.utime(path, (0, 0))
+        return path
+
+    def test_prune_removes_old_job_files_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_job = self._make(tmp, "0123456789.mp4", old=True)
+            old_part = self._make(tmp, "0123456789.mp4.part", old=True)
+            fresh_job = self._make(tmp, "abcdef1234.mp4", old=False)
+            user_file = self._make(tmp, "my holiday video.mp4", old=True)
+            with patch.object(reclip_app, "DOWNLOAD_DIR", tmp):
+                reclip_app._prune_orphaned_files()
+            self.assertFalse(os.path.exists(old_job))
+            self.assertFalse(os.path.exists(old_part))
+            self.assertTrue(os.path.exists(fresh_job))
+            self.assertTrue(os.path.exists(user_file))
 
 
 class ErrorExtractionTests(unittest.TestCase):

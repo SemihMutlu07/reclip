@@ -49,6 +49,35 @@ if not _ensure_ok:
     print(f"[reclip] WARNING: {_ensure_detail}", file=sys.stderr)
 
 
+# yt-dlp writes to `{job_id}.{ext}`; anything matching this is ours, not a
+# user file that happens to live in the download folder.
+_JOB_FILE_RE = re.compile(r"^[0-9a-f]{10}\..+")
+
+
+def _prune_orphaned_files(max_age_seconds: int = 3600) -> None:
+    """Remove leftover job files from previous runs in DOWNLOAD_DIR.
+
+    `jobs` lives in memory, so after a restart nothing in DOWNLOAD_DIR can be
+    served any more: every file named after a job id is garbage. Files touched
+    within the last hour are kept in case another ReClip instance shares the
+    folder and is still downloading.
+    """
+    if not os.path.isdir(DOWNLOAD_DIR):
+        return
+    cutoff = time.time() - max_age_seconds
+    for name in os.listdir(DOWNLOAD_DIR):
+        if not _JOB_FILE_RE.match(name):
+            continue
+        path = os.path.join(DOWNLOAD_DIR, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+_prune_orphaned_files()
+
 jobs = {}
 
 # Prefer WhatsApp-compatible H.264 + AAC when merging MP4.
