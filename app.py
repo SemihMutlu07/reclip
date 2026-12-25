@@ -351,6 +351,9 @@ class _Pipeline:
         self.err_files = []
         self.stdout = None
         self.fd = None
+        # yt-dlp writes fragment temp files (e.g. "--Frag42.part") relative to
+        # its cwd when streaming "-o -"; keep them in a private temp dir.
+        self.workdir = tempfile.mkdtemp(prefix="reclip-")
 
     def close(self):
         for p in self.procs:
@@ -380,6 +383,13 @@ class _Pipeline:
             except OSError:
                 pass
         self.err_files = []
+        if self.workdir:
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            self.workdir = None
+
+
+def _spawn_pipeline_proc(pipe: _Pipeline, cmd, **kwargs):
+    return subprocess.Popen(cmd, cwd=pipe.workdir, bufsize=0, **kwargs)
 
 
 def _start_pipeline(plan: dict) -> _Pipeline:
@@ -391,9 +401,9 @@ def _start_pipeline(plan: dict) -> _Pipeline:
         return f
 
     if plan["ffmpeg"] is None:
-        yt = subprocess.Popen(
-            plan["ytdlp"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        yt = _spawn_pipeline_proc(
+            pipe, plan["ytdlp"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_tmp(),
         )
         pipe.procs.append(yt)
         pipe.stdout = yt.stdout
@@ -402,14 +412,14 @@ def _start_pipeline(plan: dict) -> _Pipeline:
 
     if plan["ytdlp_audio"] is None:
         # One producer feeding ffmpeg on stdin.
-        yt = subprocess.Popen(
-            plan["ytdlp"], stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        yt = _spawn_pipeline_proc(
+            pipe, plan["ytdlp"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_tmp(),
         )
         pipe.procs.append(yt)
-        ff = subprocess.Popen(
-            plan["ffmpeg"], stdin=yt.stdout,
-            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        ff = _spawn_pipeline_proc(
+            pipe, plan["ffmpeg"], stdin=yt.stdout,
+            stdout=subprocess.PIPE, stderr=err_tmp(),
         )
         pipe.procs.append(ff)
         try:
@@ -421,14 +431,14 @@ def _start_pipeline(plan: dict) -> _Pipeline:
         return pipe
 
     # Two producers (video + audio) feeding one ffmpeg process.
-    v = subprocess.Popen(
-        plan["ytdlp"], stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+    v = _spawn_pipeline_proc(
+        pipe, plan["ytdlp"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=err_tmp(),
     )
     pipe.procs.append(v)
-    a = subprocess.Popen(
-        plan["ytdlp_audio"], stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+    a = _spawn_pipeline_proc(
+        pipe, plan["ytdlp_audio"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=err_tmp(),
     )
     pipe.procs.append(a)
     vfd = v.stdout.fileno()
@@ -438,9 +448,9 @@ def _start_pipeline(plan: dict) -> _Pipeline:
         f"pipe:{afd}" if tok == "pipe:IN_AUDIO" else tok
         for tok in plan["ffmpeg"]
     ]
-    ff = subprocess.Popen(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=err_tmp(), bufsize=0, pass_fds=(vfd, afd),
+    ff = _spawn_pipeline_proc(
+        pipe, cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=err_tmp(), pass_fds=(vfd, afd),
     )
     pipe.procs.append(ff)
     try:
