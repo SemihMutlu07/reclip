@@ -155,35 +155,48 @@ class StreamPlanTests(unittest.TestCase):
         self.assertEqual(len(reclip_app._safe_filename("x" * 300, ".mp4")), 104)
 
 
-class StreamEndpointTests(unittest.TestCase):
+class PrepareAndStreamTests(unittest.TestCase):
     def setUp(self):
         self.client = reclip_app.app.test_client()
+        reclip_app._pending_streams.clear()
 
-    def test_stream_rejects_missing_or_non_http_url(self):
-        resp = self.client.get("/api/stream?format=video")
+    def tearDown(self):
+        reclip_app._pending_streams.clear()
+
+    def _prepare(self, payload=None):
+        payload = payload or {"url": "https://example.com/v", "format": "video", "title": "My Clip"}
+        fake_pipe = MagicMock()
+        fake_pipe.fd = 3
+        with patch("app._start_pipeline", return_value=fake_pipe), \
+             patch("app._read_first_chunk", return_value=b"first"):
+            resp = self.client.post("/api/prepare", json=payload)
+        return resp, fake_pipe
+
+    def test_prepare_rejects_missing_or_non_http_url(self):
+        resp = self.client.post("/api/prepare", json={"format": "video"})
         self.assertEqual(resp.status_code, 400)
-        resp = self.client.get("/api/stream?url=file:///etc/passwd")
+        resp = self.client.post("/api/prepare", json={"url": "file:///etc/passwd"})
         self.assertEqual(resp.status_code, 400)
 
-    def test_stream_reports_pipeline_error_before_first_byte(self):
+    def test_prepare_reports_pipeline_error_before_first_byte(self):
         fake_pipe = MagicMock()
         with patch("app._start_pipeline", return_value=fake_pipe), \
              patch("app._read_first_chunk", return_value=b""), \
              patch("app._pipeline_error", return_value="ERROR: nope"):
-            resp = self.client.get("/api/stream?url=https://example.com/v&format=video")
+            resp = self.client.post("/api/prepare", json={"url": "https://example.com/v"})
         self.assertEqual(resp.status_code, 502)
         self.assertIn("nope", resp.get_json()["error"])
         fake_pipe.close.assert_called_once()
+        self.assertEqual(reclip_app._pending_streams, {})
 
-    def test_stream_returns_attachment_and_streams_chunks(self):
-        fake_pipe = MagicMock()
-        fake_pipe.fd = 3
-        with patch("app._start_pipeline", return_value=fake_pipe), \
-             patch("app._read_first_chunk", return_value=b"first"), \
-             patch("app.os.read", side_effect=[b"second", b""]):
-            resp = self.client.get(
-                "/api/stream?url=https://example.com/v&format=video&title=My+Clip"
-            )
+    def test_prepare_then_stream_returns_attachment_and_chunks_once(self):
+        prep, fake_pipe = self._prepare()
+        self.assertEqual(prep.status_code, 200)
+        token = prep.get_json()["token"]
+        self.assertEqual(prep.get_json()["filename"], "My Clip.mp4")
+
+        with patch("app.os.read", side_effect=[b"second", b""]):
+            resp = self.client.get(f"/api/stream/{token}")
             body = resp.get_data()
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(body, b"firstsecond")
@@ -193,18 +206,38 @@ class StreamEndpointTests(unittest.TestCase):
         self.assertNotIn("Content-Length", resp.headers)
         fake_pipe.close.assert_called_once()
 
+        # Token is single-use.
+        again = self.client.get(f"/api/stream/{token}")
+        self.assertEqual(again.status_code, 404)
+        self.assertIn("error", again.get_json())
+
+    def test_stream_unknown_token_returns_404(self):
+        resp = self.client.get("/api/stream/nosuchtoken")
+        self.assertEqual(resp.status_code, 404)
+        self.assertIn("error", resp.get_json())
+
     def test_stream_sets_content_length_when_combined_size_is_known(self):
-        fake_pipe = MagicMock()
-        fake_pipe.fd = 3
-        with patch("app._start_pipeline", return_value=fake_pipe), \
-             patch("app._read_first_chunk", return_value=b"first"), \
-             patch("app.os.read", side_effect=[b"second", b""]):
-            resp = self.client.get(
-                "/api/stream?url=https://example.com/v&format=video&combined=1&size=11"
-            )
+        prep, _ = self._prepare({
+            "url": "https://example.com/v",
+            "format": "video",
+            "combined": True,
+            "size": "11",
+            "title": "Clip",
+        })
+        token = prep.get_json()["token"]
+        with patch("app.os.read", side_effect=[b"second", b""]):
+            resp = self.client.get(f"/api/stream/{token}")
             resp.get_data()
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.headers["Content-Length"], "11")
+
+    def test_sweep_closes_expired_prepared_streams(self):
+        fake_pipe = MagicMock()
+        reclip_app._pending_streams["old"] = {"pipe": fake_pipe, "created": 0.0}
+        with patch("app.time.time", return_value=reclip_app.PENDING_STREAM_TTL + 1):
+            reclip_app._sweep_pending_streams()
+        self.assertNotIn("old", reclip_app._pending_streams)
+        fake_pipe.close.assert_called_once()
 
 
 class ErrorExtractionTests(unittest.TestCase):

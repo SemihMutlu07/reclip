@@ -5,7 +5,9 @@ import time
 import json
 import shutil
 import select
+import uuid
 import tempfile
+import threading
 import subprocess
 import importlib.util
 from urllib.parse import quote
@@ -547,25 +549,40 @@ def get_playlist_info():
         return jsonify({"error": str(e)}), 400
 
 
-@app.route("/api/stream")
-def stream_download():
-    """Stream one media file directly to the browser as an attachment.
+# Prepared streams waiting for the browser to fetch them (keyed by token).
+# /api/prepare starts the pipeline and waits for the first media chunk, so the
+# page learns immediately whether the download is ready or failed. The browser
+# then fetches /api/stream/<token> and its download manager takes over.
+_pending_streams = {}
+_pending_lock = threading.Lock()
+PENDING_STREAM_TTL = 60
 
-    The browser's download manager owns the transfer from the first byte, so
-    the page is free and Chrome shows the download progress itself.
-    """
-    url = (request.args.get("url") or "").strip()
+
+def _sweep_pending_streams():
+    cutoff = time.time() - PENDING_STREAM_TTL
+    with _pending_lock:
+        for token, entry in list(_pending_streams.items()):
+            if entry["created"] < cutoff:
+                _pending_streams.pop(token, None)
+                entry["pipe"].close()
+
+
+@app.route("/api/prepare", methods=["POST"])
+def prepare_download():
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
     if not url.startswith(("http://", "https://")):
         return jsonify({"error": "No URL provided"}), 400
 
+    _sweep_pending_streams()
     plan = _stream_plan(
         url,
-        request.args.get("format", "video"),
-        request.args.get("format_id", ""),
-        request.args.get("combined") == "1",
-        request.args.get("vcodec", ""),
-        request.args.get("title", ""),
-        request.args.get("ext", ""),
+        data.get("format") or "video",
+        data.get("format_id") or "",
+        bool(data.get("combined")),
+        data.get("vcodec") or "",
+        data.get("title") or "",
+        data.get("ext") or "",
     )
 
     attempts = 5 if _is_tiktok(url) else 1
@@ -586,6 +603,35 @@ def stream_download():
 
     if first_chunk is None:
         return jsonify({"error": last_error}), 502
+
+    token = uuid.uuid4().hex[:16]
+    entry = {
+        "pipe": pipe,
+        "first_chunk": first_chunk,
+        "plan": plan,
+        "size": str(data.get("size") or ""),
+        "created": time.time(),
+    }
+    with _pending_lock:
+        _pending_streams[token] = entry
+    return jsonify({"token": token, "filename": plan["filename"]})
+
+
+@app.route("/api/stream/<token>")
+def stream_download(token):
+    """Stream a prepared media file directly to the browser as an attachment.
+
+    The browser's download manager owns the transfer from the first byte, so
+    the page is free and Chrome shows the download progress itself.
+    """
+    with _pending_lock:
+        entry = _pending_streams.pop(token, None)
+    if entry is None:
+        return jsonify({"error": "Download request expired — press Download again"}), 404
+
+    pipe = entry["pipe"]
+    first_chunk = entry["first_chunk"]
+    plan = entry["plan"]
 
     def generate():
         try:
@@ -611,7 +657,7 @@ def stream_download():
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
     }
-    size = (request.args.get("size") or "").strip()
+    size = entry["size"].strip()
     if plan["ffmpeg"] is None and size.isdigit() and int(size) > 0:
         headers["Content-Length"] = size
 

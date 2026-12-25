@@ -259,13 +259,24 @@
     }
     .card-dl-btn:hover { background: #2d2d2a; }
     .card-dl-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-    .card-dl-btn.sent { background: var(--success); color: #fff; }
 
     .card-status {
       font-size: 0.68rem;
       color: var(--muted);
     }
+    .card-status.done { color: var(--success); }
     .card-status.error { color: var(--error); }
+
+    .spin {
+      display: inline-block;
+      width: 10px; height: 10px;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
 
     .q-chip {
       padding: 4px 10px;
@@ -570,8 +581,14 @@
 
       let actionHtml = '';
       if (c.status === 'ready') {
-        const sent = c.sent ? `<span class="card-status">→ Chrome downloads</span>` : '';
-        actionHtml = `<button class="card-dl-btn${c.sent ? ' sent' : ''}" onclick="dlCard(${idx})">Download</button>${qualityChips}${sent}`;
+        if (c.state === 'starting') {
+          actionHtml = `<button class="card-dl-btn" disabled><span class="spin"></span> Starting…</button>`;
+        } else if (c.state === 'started') {
+          actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download again</button>${qualityChips}
+            <span class="card-status done">✓ In Chrome downloads</span>`;
+        } else {
+          actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
+        }
       } else if (c.status === 'error') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Retry</button>
           <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
@@ -599,7 +616,9 @@
     }
 
     function pickFormat(idx, formatId) {
-      cardData[idx].selectedFormatId = formatId;
+      const c = cardData[idx];
+      c.selectedFormatId = formatId;
+      if (c.state === 'started') c.state = 'idle';
       renderCard(idx);
     }
 
@@ -607,26 +626,25 @@
       return (c.formats || []).find(f => f.id === c.selectedFormatId) || null;
     }
 
-    function streamUrl(idx) {
+    function downloadPayload(idx) {
       const c = cardData[idx];
       const f = selectedFormat(c);
-      const p = new URLSearchParams({
+      return {
         url: c.url,
         format: currentFormat,
         format_id: f ? f.id : '',
-        combined: f && f.combined ? '1' : '0',
+        combined: !!(f && f.combined),
         vcodec: f && f.vcodec ? f.vcodec : '',
         ext: f && f.ext ? f.ext : '',
         size: f && f.size ? String(f.size) : '',
         title: c.title || '',
-      });
-      return `/api/stream?${p.toString()}`;
+      };
     }
 
-    // Hand the download to the browser: point a hidden iframe at the streaming
-    // endpoint. Chrome's own download manager takes over and shows the progress;
-    // the page stays free. An error response (JSON) renders in the iframe and
-    // surfaces on the card.
+    // Hand a prepared stream to the browser: point a hidden iframe at it and
+    // Chrome's own download manager takes over (progress lives there, the page
+    // stays free). A non-file response (e.g. an expired token) renders in the
+    // iframe and is reported back to the card.
     function startBrowserDownload(url, onError) {
       const frame = document.createElement('iframe');
       frame.style.display = 'none';
@@ -639,7 +657,7 @@
       frame.onload = () => {
         try {
           const txt = (frame.contentDocument?.body?.innerText || '').trim();
-          if (!txt) return; // about:blank or a real download
+          if (!txt) return; // initial about:blank
           const data = JSON.parse(txt);
           if (data.error) onError(data.error);
         } catch {}
@@ -650,24 +668,47 @@
       setTimeout(cleanup, 10 * 60 * 1000);
     }
 
-    function dlCard(idx) {
+    // Click -> "Starting…" (button disabled, no duplicate requests) -> server
+    // prepares the stream and answers success or the real error -> browser
+    // download starts -> card shows "✓ In Chrome downloads".
+    async function dlCard(idx) {
       const c = cardData[idx];
-      if (!c) return;
+      if (!c || c.state === 'starting') return;
       c.status = 'ready';
       c.error = null;
-      c.sent = true;
+      c.state = 'starting';
       renderCard(idx);
-      startBrowserDownload(streamUrl(idx), (err) => {
-        c.sent = false;
+
+      let data;
+      try {
+        const res = await fetch('/api/prepare', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(downloadPayload(idx)),
+        });
+        data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Download failed');
+      } catch (err) {
+        c.state = 'idle';
+        c.status = 'error';
+        c.error = err.message;
+        renderCard(idx);
+        return;
+      }
+
+      startBrowserDownload(`/api/stream/${data.token}`, (err) => {
+        c.state = 'idle';
         c.status = 'error';
         c.error = err;
         renderCard(idx);
       });
+      c.state = 'started';
+      renderCard(idx);
     }
 
     function dlAll() {
       cardData.forEach((c, i) => {
-        if (c.status === 'ready') dlCard(i);
+        if (c.status === 'ready' && c.state !== 'starting') dlCard(i);
       });
     }
   </script>
