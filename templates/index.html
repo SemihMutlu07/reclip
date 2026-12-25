@@ -259,15 +259,12 @@
     }
     .card-dl-btn:hover { background: #2d2d2a; }
     .card-dl-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-    .card-dl-btn.done { background: var(--success); color: #fff; }
-    .card-dl-btn.error { background: var(--error); color: #fff; }
+    .card-dl-btn.sent { background: var(--success); color: #fff; }
 
     .card-status {
       font-size: 0.68rem;
       color: var(--muted);
     }
-    .card-status.downloading { color: var(--accent); }
-    .card-status.done { color: var(--success); }
     .card-status.error { color: var(--error); }
 
     .q-chip {
@@ -342,17 +339,6 @@
     }
     .dl-all-btn:hover { background: #2d2d2a; }
     .dl-all-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-
-    .spin {
-      display: inline-block;
-      width: 10px; height: 10px;
-      border: 2px solid currentColor;
-      border-right-color: transparent;
-      border-radius: 50%;
-      animation: spin 0.6s linear infinite;
-      vertical-align: middle;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
 
     .footer {
       margin-top: 48px;
@@ -584,22 +570,8 @@
 
       let actionHtml = '';
       if (c.status === 'ready') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
-      } else if (c.status === 'downloading') {
-        const label = (c.phase === 'Converting')
-          ? 'Converting (WhatsApp)…'
-          : (c.phase === 'Downloading' ? 'Downloading…' : 'Downloading…');
-        // Only show a live % during the actual download (yt-dlp). ffmpeg progress
-        // is misleading, so no % while converting.
-        const pct = (c.phase !== 'Converting' && typeof c.progress === 'number' && c.progress > 0)
-          ? `<span class="card-status downloading"> ${c.progress}%</span>` : '';
-        actionHtml = `<span class="card-status downloading"><span class="spin"></span> ${esc(label)}${pct}</span>`;
-      } else if (c.status === 'done') {
-        const path = c.path ? `<div class="card-status done">Saved to: ${esc(c.path)}</div>` : '';
-        const warn = c.warning ? `<div class="card-status error">${esc(c.warning)}</div>` : '';
-        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
-          <span class="card-status done">${esc(c.filename || '')}</span>
-          ${path}${warn}`;
+        const sent = c.sent ? `<span class="card-status">→ Chrome downloads</span>` : '';
+        actionHtml = `<button class="card-dl-btn${c.sent ? ' sent' : ''}" onclick="dlCard(${idx})">Download</button>${qualityChips}${sent}`;
       } else if (c.status === 'error') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Retry</button>
           <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
@@ -631,92 +603,72 @@
       renderCard(idx);
     }
 
-    async function dlCard(idx) {
-      const c = cardData[idx];
-      c.status = 'downloading';
-      c.error = null;
-      renderCard(idx);
-
-      try {
-        const res = await fetch('/api/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: c.url,
-            format: currentFormat,
-            format_id: c.selectedFormatId,
-            title: c.title || '',
-          }),
-        });
-        const data = await res.json();
-        if (data.error) {
-          c.status = 'error';
-          c.error = data.error;
-          renderCard(idx);
-          return;
-        }
-        c.jobId = data.job_id;
-        pollCard(idx);
-      } catch (err) {
-        c.status = 'error';
-        c.error = err.message;
-        renderCard(idx);
-      }
+    function selectedFormat(c) {
+      return (c.formats || []).find(f => f.id === c.selectedFormatId) || null;
     }
 
-    function pollCard(idx) {
+    function streamUrl(idx) {
       const c = cardData[idx];
-      const iv = setInterval(async () => {
+      const f = selectedFormat(c);
+      const p = new URLSearchParams({
+        url: c.url,
+        format: currentFormat,
+        format_id: f ? f.id : '',
+        combined: f && f.combined ? '1' : '0',
+        vcodec: f && f.vcodec ? f.vcodec : '',
+        ext: f && f.ext ? f.ext : '',
+        size: f && f.size ? String(f.size) : '',
+        title: c.title || '',
+      });
+      return `/api/stream?${p.toString()}`;
+    }
+
+    // Hand the download to the browser: point a hidden iframe at the streaming
+    // endpoint. Chrome's own download manager takes over and shows the progress;
+    // the page stays free. An error response (JSON) renders in the iframe and
+    // surfaces on the card.
+    function startBrowserDownload(url, onError) {
+      const frame = document.createElement('iframe');
+      frame.style.display = 'none';
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        frame.remove();
+      };
+      frame.onload = () => {
         try {
-          const res = await fetch(`/api/status/${c.jobId}`);
-          const data = await res.json();
-          if (data.status === 'done') {
-            clearInterval(iv);
-            c.status = 'done';
-            c.filename = data.filename;
-            c.path = data.path || null;
-            c.warning = data.warning || null;
-            renderCard(idx);
-            saveCard(idx);
-          } else if (data.status === 'error') {
-            clearInterval(iv);
-            c.status = 'error';
-            c.error = data.error;
-            renderCard(idx);
-          } else {
-            // still downloading: surface phase + live %
-            c.phase = data.phase || 'Downloading';
-            c.progress = typeof data.progress === 'number' ? data.progress : c.progress;
-          }
-        } catch {
-          clearInterval(iv);
-          c.status = 'error';
-          c.error = 'Lost connection to server';
-          renderCard(idx);
-        }
-      }, 1000);
+          const txt = (frame.contentDocument?.body?.innerText || '').trim();
+          if (!txt) return; // about:blank or a real download
+          const data = JSON.parse(txt);
+          if (data.error) onError(data.error);
+        } catch {}
+        cleanup();
+      };
+      document.body.appendChild(frame);
+      frame.src = url;
+      setTimeout(cleanup, 10 * 60 * 1000);
     }
 
-    function saveCard(idx) {
+    function dlCard(idx) {
       const c = cardData[idx];
-      if (!c.jobId) return;
-      const a = document.createElement('a');
-      a.href = `/api/file/${c.jobId}`;
-      a.download = c.filename || '';
-      a.click();
+      if (!c) return;
+      c.status = 'ready';
+      c.error = null;
+      c.sent = true;
+      renderCard(idx);
+      startBrowserDownload(streamUrl(idx), (err) => {
+        c.sent = false;
+        c.status = 'error';
+        c.error = err;
+        renderCard(idx);
+      });
     }
 
-    async function dlAll() {
-      const btn = document.querySelector('.dl-all-btn');
-      if (btn) { btn.disabled = true; btn.textContent = 'Downloading...'; }
-
-      for (let i = 0; i < cardData.length; i++) {
-        if (cardData[i].status === 'ready') {
-          await dlCard(i);
-        }
-      }
-
-      if (btn) { btn.disabled = false; btn.textContent = 'Download All'; }
+    function dlAll() {
+      cardData.forEach((c, i) => {
+        if (c.status === 'ready') dlCard(i);
+      });
     }
   </script>
 </body>

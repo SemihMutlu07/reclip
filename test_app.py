@@ -1,12 +1,11 @@
-"""Regression tests for yt-dlp path, format selection, transcode, and errors (no network)."""
+"""Regression tests for yt-dlp path, format selection, streaming plan, and errors (no network)."""
 
 import json
 import os
 import shutil
 import subprocess
-import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import app as reclip_app
 
@@ -18,15 +17,6 @@ class YtdlpPathTests(unittest.TestCase):
         self.assertGreaterEqual(len(cmd), 1)
         first = cmd[0]
         self.assertTrue(os.path.exists(first) or shutil.which(first), first)
-
-    @patch("app._run_ytdlp_progress", return_value=(0, ""))
-    def test_run_download_invokes_resolved_ytdlp(self, mock_run):
-        job_id = "testjob01"
-        reclip_app.jobs[job_id] = {"status": "downloading", "title": ""}
-        with patch("app.glob.glob", return_value=[]):
-            reclip_app.run_download(job_id, "https://example.com/v", "video", None)
-        cmd = mock_run.call_args[0][0]
-        self.assertEqual(cmd[: len(reclip_app.YTDLP)], reclip_app.YTDLP)
 
 
 class FormatSelectionTests(unittest.TestCase):
@@ -83,223 +73,138 @@ class FormatSelectionTests(unittest.TestCase):
         self.assertIn("1", ids)
         self.assertIn("dash-v", ids)
 
-    def test_mp4_format_string_groups_selected_video_with_aac_audio(self):
-        fmt = reclip_app._mp4_format_string("137")
-        self.assertEqual(
-            fmt,
-            "137+(bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio)/bestvideo+bestaudio/best",
+    def test_picked_format_metadata_for_streaming(self):
+        formats = [
+            {"format_id": "137", "height": 1080, "vcodec": "avc1.640028", "acodec": "none", "ext": "mp4", "tbr": 1300},
+            {"format_id": "18", "height": 360, "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "ext": "mp4", "tbr": 500, "filesize": 123456},
+        ]
+        picked = {f["id"]: f for f in reclip_app._pick_video_formats(formats)}
+        self.assertFalse(picked["137"]["combined"])
+        self.assertEqual(picked["137"]["ext"], "mp4")
+        self.assertEqual(picked["137"]["vcodec"], "avc1.640028")
+        self.assertNotIn("size", picked["137"])
+        self.assertTrue(picked["18"]["combined"])
+        self.assertEqual(picked["18"]["size"], 123456)
+
+
+class StreamPlanTests(unittest.TestCase):
+    def test_audio_plan_streams_mp3_through_ffmpeg(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "audio", "", False, "", "My Song", "",
         )
-        self.assertNotIn("137+bestaudio[ext=m4a]/bestaudio", fmt)
+        self.assertEqual(plan["content_type"], "audio/mpeg")
+        self.assertEqual(plan["filename"], "My Song.mp3")
+        self.assertIsNone(plan["ytdlp_audio"])
+        self.assertIn("libmp3lame", plan["ffmpeg"])
+        self.assertEqual(plan["ytdlp"][-3:-1], ["-o", "-"])
+        self.assertEqual(plan["ytdlp"][-1], "https://example.com/v")
 
-    def test_mp4_format_string_default_groups_h264_video_with_aac_audio(self):
-        fmt = reclip_app._mp4_format_string()
-        expected_prefix = (
-            "(bestvideo[vcodec^=avc1][ext=mp4]/bestvideo[vcodec^=avc1]/"
-            "bestvideo[ext=mp4]/bestvideo)+(bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio)"
+    def test_merged_video_plan_uses_two_producers_and_fragmented_mp4(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "video", "137", False, "avc1.4d401f", "Clip", "",
         )
-        self.assertTrue(fmt.startswith(expected_prefix))
-        self.assertTrue(fmt.endswith("/bestvideo+bestaudio/best"))
-        self.assertEqual(fmt.count("/bestvideo+bestaudio/best"), 1)
+        self.assertEqual(plan["content_type"], "video/mp4")
+        self.assertEqual(plan["filename"], "Clip.mp4")
+        self.assertIsNotNone(plan["ytdlp_audio"])
+        self.assertIn("137", plan["ytdlp"])
+        self.assertIn(reclip_app.AAC_AUDIO_SELECTOR, plan["ytdlp_audio"])
+        self.assertIn("pipe:IN_VIDEO", plan["ffmpeg"])
+        self.assertIn("pipe:IN_AUDIO", plan["ffmpeg"])
+        self.assertIn("frag_keyframe+empty_moov+default_base_moof", plan["ffmpeg"])
+        copy_idx = plan["ffmpeg"].index("-c:v")
+        self.assertEqual(plan["ffmpeg"][copy_idx + 1], "copy")
 
-    def test_mp4_format_string_fallback_keeps_video_audio_pair(self):
-        for fmt in (
-            reclip_app._mp4_format_string("137"),
-            reclip_app._mp4_format_string(),
-        ):
-            primary, fallback = fmt.split("/bestvideo+bestaudio/best", 1)
-            self.assertIn("+(", primary)
-            self.assertEqual(fallback, "")
-
-
-class WhatsAppTranscodeTests(unittest.TestCase):
-    def test_whatsapp_compatible_h264_aac_lc(self):
-        streams = [
-            {"codec_type": "video", "codec_name": "h264", "codec_tag_string": "avc1", "pix_fmt": "yuv420p"},
-            {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a", "profile": "LC"},
-        ]
-        with patch("app._ffprobe_streams", return_value=streams):
-            self.assertTrue(reclip_app._is_whatsapp_compatible_video("/fake.mp4"))
-
-    def test_whatsapp_incompatible_vp9(self):
-        streams = [
-            {"codec_type": "video", "codec_name": "vp9", "codec_tag_string": "vp09", "pix_fmt": "yuv420p"},
-            {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a", "profile": "LC"},
-        ]
-        with patch("app._ffprobe_streams", return_value=streams):
-            self.assertFalse(reclip_app._is_whatsapp_compatible_video("/fake.mp4"))
-
-    def test_whatsapp_incompatible_hevc(self):
-        streams = [
-            {"codec_type": "video", "codec_name": "hevc", "codec_tag_string": "hvc1", "pix_fmt": "yuv420p"},
-            {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a", "profile": "LC"},
-        ]
-        with patch("app._ffprobe_streams", return_value=streams):
-            self.assertFalse(reclip_app._is_whatsapp_compatible_video("/fake.mp4"))
-
-    def test_whatsapp_incompatible_he_aac(self):
-        streams = [
-            {"codec_type": "video", "codec_name": "h264", "codec_tag_string": "avc1", "pix_fmt": "yuv420p"},
-            {"codec_type": "audio", "codec_name": "aac", "codec_tag_string": "mp4a", "profile": "HE-AAC"},
-        ]
-        with patch("app._ffprobe_streams", return_value=streams):
-            self.assertFalse(reclip_app._is_whatsapp_compatible_video("/fake.mp4"))
-
-    @patch("app.os.replace")
-    @patch("app.os.remove")
-    @patch("app.subprocess.run")
-    @patch("app.shutil.which")
-    def test_transcode_failure_preserves_original(self, mock_which, mock_run, mock_remove, mock_replace):
-        mock_which.return_value = "/usr/bin/ffmpeg"
-        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="fail")
-        path = "/tmp/test_video.mp4"
-        with patch("app.os.path.isfile", return_value=True):
-            ok, err = reclip_app._transcode_for_whatsapp(path)
-        self.assertFalse(ok)
-        self.assertIn("conversion", err.lower())
-        mock_replace.assert_not_called()
-
-    @patch("app.os.replace")
-    @patch("app._is_whatsapp_compatible_video")
-    @patch("app.subprocess.run")
-    @patch("app.shutil.which")
-    def test_transcode_success_replaces_file(self, mock_which, mock_run, mock_compatible, mock_replace):
-        mock_which.return_value = "/usr/bin/ffmpeg"
-        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-        mock_compatible.return_value = True
-        path = "/tmp/test_video.mp4"
-        ok, err = reclip_app._transcode_for_whatsapp(path)
-        self.assertTrue(ok)
-        self.assertIsNone(err)
-        mock_replace.assert_called_once()
-
-    @patch("app.shutil.which")
-    def test_transcode_missing_ffmpeg_returns_clear_error(self, mock_which):
-        mock_which.return_value = None
-        ok, err = reclip_app._transcode_for_whatsapp("/tmp/test_video.mp4")
-        self.assertFalse(ok)
-        self.assertIn("ffmpeg not found", err)
-
-    @patch("app.subprocess.run")
-    @patch("app.shutil.which")
-    def test_transcode_uses_main_profile_without_fixed_level(self, mock_which, mock_run):
-        mock_which.return_value = "/usr/bin/ffmpeg"
-        mock_run.return_value = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-        path = "/tmp/test_video.mp4"
-        with patch("app._is_whatsapp_compatible_video", return_value=True):
-            with patch("app.os.replace"):
-                reclip_app._transcode_for_whatsapp(path)
-        cmd = mock_run.call_args[0][0]
-        self.assertIn("-profile:v", cmd)
-        self.assertIn("main", cmd)
-        self.assertNotIn("-level", cmd)
-
-
-class RunDownloadTranscodeTests(unittest.TestCase):
-    @patch("app._transcode_for_whatsapp")
-    @patch("app._is_whatsapp_compatible_video")
-    @patch("app.glob.glob")
-    @patch("app._run_ytdlp_progress", return_value=(0, ""))
-    def test_run_download_transcode_failure_keeps_original_available(
-        self, mock_run, mock_glob, mock_compatible, mock_transcode,
-    ):
-        job_id = "transfail01"
-        fake_path = os.path.join(reclip_app.DOWNLOAD_DIR, f"{job_id}.mp4")
-        mock_glob.return_value = [fake_path]
-        mock_compatible.return_value = False
-        mock_transcode.return_value = (False, "Video conversion for WhatsApp failed")
-
-        with open(fake_path, "wb") as f:
-            f.write(b"fake incompatible video")
-
-        reclip_app.jobs[job_id] = {"status": "downloading", "title": ""}
-        try:
-            reclip_app.run_download(job_id, "https://example.com/v", "video", None)
-            job = reclip_app.jobs[job_id]
-            # Media must never be blocked: keep the file, mark done, and warn.
-            self.assertEqual(job["status"], "done")
-            self.assertEqual(job.get("file"), fake_path)
-            self.assertIn("conversion", job.get("warning", "").lower())
-            self.assertTrue(os.path.isfile(fake_path))
-        finally:
-            if os.path.isfile(fake_path):
-                os.remove(fake_path)
+    def test_merged_video_plan_reencodes_non_h264_when_compat_enabled(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "video", "248", False, "vp9", "Clip", "",
+        )
+        c_idx = plan["ffmpeg"].index("-c:v")
+        self.assertEqual(plan["ffmpeg"][c_idx + 1], "libx264")
 
     @patch.dict(os.environ, {"RECLIP_WHATSAPP_COMPAT": "0"}, clear=False)
-    @patch("app.glob.glob")
-    @patch("app._run_ytdlp_progress", return_value=(0, ""))
-    def test_run_download_ignores_partial_files(self, mock_run, mock_glob):
-        job_id = "partial01"
-        real = os.path.join(reclip_app.DOWNLOAD_DIR, f"{job_id}.mp4")
-        part = os.path.join(reclip_app.DOWNLOAD_DIR, f"{job_id}.mp4.part")
-        mock_glob.return_value = [real, part]
-        with open(real, "wb") as f:
-            f.write(b"real")
-        with open(part, "wb") as f:
-            f.write(b"partial")
-        reclip_app.jobs[job_id] = {"status": "downloading", "title": ""}
-        try:
-            reclip_app.run_download(job_id, "https://example.com/v", "video", None)
-            job = reclip_app.jobs[job_id]
-            self.assertEqual(job["status"], "done")
-            self.assertEqual(job.get("file"), real)
-            self.assertFalse(os.path.exists(part))
-        finally:
-            for p in (real, part):
-                if os.path.isfile(p):
-                    os.remove(p)
+    def test_merged_video_plan_keeps_vp9_copy_when_compat_disabled(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "video", "248", False, "vp9", "Clip", "",
+        )
+        c_idx = plan["ffmpeg"].index("-c:v")
+        self.assertEqual(plan["ffmpeg"][c_idx + 1], "copy")
+
+    def test_combined_video_plan_streams_ytdlp_bytes_directly(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "video", "18", True, "avc1.42001E", "Clip", "webm",
+        )
+        self.assertIsNone(plan["ffmpeg"])
+        self.assertIsNone(plan["ytdlp_audio"])
+        self.assertEqual(plan["content_type"], "video/webm")
+        self.assertEqual(plan["filename"], "Clip.webm")
+        self.assertEqual(plan["ytdlp"][-1], "https://example.com/v")
+
+    def test_tiktok_plan_impersonates_chrome(self):
+        plan = reclip_app._stream_plan(
+            "https://www.tiktok.com/@u/video/1", "video", "h264", True, "h264", "TT", "mp4",
+        )
+        self.assertIn("--impersonate", plan["ytdlp"])
+        self.assertIn("chrome", plan["ytdlp"])
+
+    def test_safe_filename_strips_path_and_quotes(self):
+        self.assertEqual(
+            reclip_app._safe_filename('a/b:c*d?"e<f>g|h', ".mp4"),
+            "abcdefgh.mp4",
+        )
+        self.assertEqual(reclip_app._safe_filename("   ", ".mp3"), "reclip.mp3")
+        self.assertEqual(len(reclip_app._safe_filename("x" * 300, ".mp4")), 104)
 
 
-class FileServingPathTests(unittest.TestCase):
-    def test_file_serving_rejects_path_outside_download_dir(self):
-        client = reclip_app.app.test_client()
-        reclip_app.jobs["outside"] = {
-            "status": "done",
-            "file": "/etc/hostname",
-            "filename": "hostname",
-        }
-        resp = client.get("/api/file/outside")
+class StreamEndpointTests(unittest.TestCase):
+    def setUp(self):
+        self.client = reclip_app.app.test_client()
+
+    def test_stream_rejects_missing_or_non_http_url(self):
+        resp = self.client.get("/api/stream?format=video")
         self.assertEqual(resp.status_code, 400)
-        self.assertIn("Invalid file path", resp.get_json()["error"])
+        resp = self.client.get("/api/stream?url=file:///etc/passwd")
+        self.assertEqual(resp.status_code, 400)
 
-    def test_file_serving_missing_file_returns_404(self):
-        client = reclip_app.app.test_client()
-        reclip_app.jobs["missing"] = {
-            "status": "done",
-            "file": os.path.join(reclip_app.DOWNLOAD_DIR, "nope.mp4"),
-            "filename": "nope.mp4",
-        }
-        resp = client.get("/api/file/missing")
-        self.assertEqual(resp.status_code, 404)
+    def test_stream_reports_pipeline_error_before_first_byte(self):
+        fake_pipe = MagicMock()
+        with patch("app._start_pipeline", return_value=fake_pipe), \
+             patch("app._read_first_chunk", return_value=b""), \
+             patch("app._pipeline_error", return_value="ERROR: nope"):
+            resp = self.client.get("/api/stream?url=https://example.com/v&format=video")
+        self.assertEqual(resp.status_code, 502)
+        self.assertIn("nope", resp.get_json()["error"])
+        fake_pipe.close.assert_called_once()
 
-    def test_resolve_download_dir_respects_env_override(self):
-        with patch.dict(os.environ, {"RECLIP_DOWNLOAD_DIR": "~/Downloads/ReClip"}, clear=False):
-            self.assertEqual(
-                reclip_app._resolve_download_dir(),
-                os.path.abspath(os.path.join(os.path.expanduser("~"), "Downloads", "ReClip")),
+    def test_stream_returns_attachment_and_streams_chunks(self):
+        fake_pipe = MagicMock()
+        fake_pipe.fd = 3
+        with patch("app._start_pipeline", return_value=fake_pipe), \
+             patch("app._read_first_chunk", return_value=b"first"), \
+             patch("app.os.read", side_effect=[b"second", b""]):
+            resp = self.client.get(
+                "/api/stream?url=https://example.com/v&format=video&title=My+Clip"
             )
+            body = resp.get_data()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(body, b"firstsecond")
+        self.assertEqual(resp.headers["Content-Type"], "video/mp4")
+        self.assertIn("attachment", resp.headers["Content-Disposition"])
+        self.assertIn("My%20Clip.mp4", resp.headers["Content-Disposition"])
+        self.assertNotIn("Content-Length", resp.headers)
+        fake_pipe.close.assert_called_once()
 
-
-class OrphanCleanupTests(unittest.TestCase):
-    def _make(self, directory, name, old):
-        path = os.path.join(directory, name)
-        with open(path, "wb") as f:
-            f.write(b"x")
-        if old:
-            os.utime(path, (0, 0))
-        return path
-
-    def test_prune_removes_old_job_files_only(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            old_job = self._make(tmp, "0123456789.mp4", old=True)
-            old_part = self._make(tmp, "0123456789.mp4.part", old=True)
-            fresh_job = self._make(tmp, "abcdef1234.mp4", old=False)
-            user_file = self._make(tmp, "my holiday video.mp4", old=True)
-            with patch.object(reclip_app, "DOWNLOAD_DIR", tmp):
-                reclip_app._prune_orphaned_files()
-            self.assertFalse(os.path.exists(old_job))
-            self.assertFalse(os.path.exists(old_part))
-            self.assertTrue(os.path.exists(fresh_job))
-            self.assertTrue(os.path.exists(user_file))
+    def test_stream_sets_content_length_when_combined_size_is_known(self):
+        fake_pipe = MagicMock()
+        fake_pipe.fd = 3
+        with patch("app._start_pipeline", return_value=fake_pipe), \
+             patch("app._read_first_chunk", return_value=b"first"), \
+             patch("app.os.read", side_effect=[b"second", b""]):
+            resp = self.client.get(
+                "/api/stream?url=https://example.com/v&format=video&combined=1&size=11"
+            )
+            resp.get_data()
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["Content-Length"], "11")
 
 
 class ErrorExtractionTests(unittest.TestCase):

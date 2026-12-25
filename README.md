@@ -61,6 +61,9 @@ docker build -t reclip . && docker run -p 8899:8899 reclip
 4. Select quality/resolution if available
 5. Click **Download** on individual videos, or **Download All**
 
+The download is streamed straight into your browser's own download manager, so the file
+appears in Chrome's downloads with live progress. The page stays free — no waiting in ReClip.
+
 ## Supported Sites
 
 Anything [yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md), including:
@@ -73,24 +76,23 @@ ReClip reads a couple of optional environment variables so you can control where
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
-| `RECLIP_DOWNLOAD_DIR` | `<repo>/downloads/` | Where downloaded files are written. Set to something like `~/Downloads/ReClip` to keep them in your Downloads folder. |
-| `RECLIP_WHATSAPP_COMPAT` | `1` | Re-encode downloads to WhatsApp-friendly H.264+AAC after download. Set `0` to keep the untouched original (faster, and never blocked by a failed re-encode). |
+| `RECLIP_WHATSAPP_COMPAT` | `1` | Re-encode non-H.264 video to WhatsApp-friendly H.264+AAC while streaming the merged MP4. Set `0` to copy the original video stream. |
 | `PORT` | `8899` | Local server port. |
+
+Downloads are not saved on the server: yt-dlp (and ffmpeg for merged video or MP3) streams
+directly into the browser's own download, which writes the file to your browser's downloads folder.
 
 ### TikTok downloads
 
-TikTok blocks plain HTTP downloads (`403 Access Denied`) and even yt-dlp's bare extractor (`Unable to extract universal data`). ReClip uses **yt-dlp with Chrome impersonation** (`--impersonate chrome`, backed by `curl-cffi`), which makes yt-dlp mimic a real Chrome TLS fingerprint and solve TikTok's anti-bot JS challenge itself — no browser window is spawned. Because the challenge is intermittent, ReClip retries a few times before giving up. Downloads run in a background thread (the UI never freezes) and show live progress.
+TikTok blocks plain HTTP downloads (`403 Access Denied`) and even yt-dlp's bare extractor (`Unable to extract universal data`). ReClip uses **yt-dlp with Chrome impersonation** (`--impersonate chrome`, backed by `curl-cffi`), which makes yt-dlp mimic a real Chrome TLS fingerprint and solve TikTok's anti-bot JS challenge itself — no browser window is spawned. Because the challenge is intermittent, ReClip retries a few times before giving up.
 
 > Install `curl-cffi` for TikTok support: `pip install curl-cffi`. `./reclip.sh` does this automatically.
-
-
-Media is never blocked: if the optional WhatsApp re-encode fails, the original file is kept and a warning is shown instead of failing the download.
 
 ## Stack
 
 - **Backend:** Python + Flask
 - **Frontend:** Vanilla HTML/CSS/JS (single file, no build step)
-- **Download engine:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) + [ffmpeg](https://ffmpeg.org/)
+- **Download engine:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) + [ffmpeg](https://ffmpeg.org/) streamed through HTTP to the browser
 - **TikTok:** yt-dlp + `--impersonate chrome` (via [curl-cffi](https://github.com/lexiforest/curl_cffi))
 - **Dependencies:** 3 (Flask, yt-dlp, curl-cffi)
 

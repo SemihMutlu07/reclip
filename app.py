@@ -2,108 +2,38 @@ import os
 import sys
 import re
 import time
-import uuid
-import glob
 import json
 import shutil
-import importlib.util
+import select
+import tempfile
 import subprocess
-import threading
-from flask import Flask, request, jsonify, send_file, render_template
+import importlib.util
+from urllib.parse import quote
+from flask import Flask, Response, jsonify, render_template, request
 
 app = Flask(__name__)
 
-
-def _expand_and_abs(path: str) -> str:
-    return os.path.abspath(os.path.expanduser(os.path.expandvars(path)))
-
-
-def _resolve_download_dir() -> str:
-    """Where downloaded media is written.
-
-    Override with RECLIP_DOWNLOAD_DIR (e.g. ~/Downloads/ReClip). Defaults to the
-    project's own `downloads/` folder so the app stays self-contained.
-    """
-    configured = os.environ.get("RECLIP_DOWNLOAD_DIR")
-    if configured:
-        return _expand_and_abs(configured)
-    return _expand_and_abs(os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloads"))
-
-
-DOWNLOAD_DIR = _resolve_download_dir()
-
-
-def _ensure_download_dir() -> tuple[bool, str]:
-    """Make sure the download dir exists and is writable. Returns (ok, detail)."""
-    try:
-        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-        if not os.access(DOWNLOAD_DIR, os.W_OK):
-            return False, f"Download folder is not writable: {DOWNLOAD_DIR}"
-        return True, DOWNLOAD_DIR
-    except OSError as e:
-        return False, f"Could not create download folder {DOWNLOAD_DIR}: {e}"
-
-
-_ensure_ok, _ensure_detail = _ensure_download_dir()
-if not _ensure_ok:
-    print(f"[reclip] WARNING: {_ensure_detail}", file=sys.stderr)
-
-
-# yt-dlp writes to `{job_id}.{ext}`; anything matching this is ours, not a
-# user file that happens to live in the download folder.
-_JOB_FILE_RE = re.compile(r"^[0-9a-f]{10}\..+")
-
-
-def _prune_orphaned_files(max_age_seconds: int = 3600) -> None:
-    """Remove leftover job files from previous runs in DOWNLOAD_DIR.
-
-    `jobs` lives in memory, so after a restart nothing in DOWNLOAD_DIR can be
-    served any more: every file named after a job id is garbage. Files touched
-    within the last hour are kept in case another ReClip instance shares the
-    folder and is still downloading.
-    """
-    if not os.path.isdir(DOWNLOAD_DIR):
-        return
-    cutoff = time.time() - max_age_seconds
-    for name in os.listdir(DOWNLOAD_DIR):
-        if not _JOB_FILE_RE.match(name):
-            continue
-        path = os.path.join(DOWNLOAD_DIR, name)
-        try:
-            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                os.remove(path)
-        except OSError:
-            pass
-
-
-_prune_orphaned_files()
-
-jobs = {}
-
-# Prefer WhatsApp-compatible H.264 + AAC when merging MP4.
+# Prefer H.264 + AAC so the merged MP4 plays everywhere (WhatsApp, iOS).
 H264_VIDEO_SELECTOR = (
     "bestvideo[vcodec^=avc1][ext=mp4]/bestvideo[vcodec^=avc1]/bestvideo[ext=mp4]/bestvideo"
 )
 AAC_AUDIO_SELECTOR = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
+BEST_COMBINED_SELECTOR = "best[vcodec^=avc1][ext=mp4]/best[vcodec^=avc1]/best[ext=mp4]/best"
 
 INSTAGRAM_PHOTO_CAROUSEL_ERROR = (
     "ReClip and yt-dlp do not yet support image-only Instagram carousel media."
 )
 
+FIRST_BYTE_TIMEOUT = 60
+
 
 def _transcode_enabled() -> bool:
-    """Whether to re-encode downloads for WhatsApp compatibility.
+    """Whether to re-encode non-H.264 video to H.264 when merging.
 
-    Disable with RECLIP_WHATSAPP_COMPAT=0 to keep the original file untouched
-    (faster, and downloads are never blocked by a failed transcode).
+    Disable with RECLIP_WHATSAPP_COMPAT=0 to keep the original video stream.
     """
     val = os.environ.get("RECLIP_WHATSAPP_COMPAT", "1").strip().lower()
     return val not in ("0", "false", "no", "off")
-
-
-def _temp_suffixes() -> tuple[str, ...]:
-    """Suffixes of yt-dlp temp/partial files we should never treat as output."""
-    return (".part", ".ytdl", ".tmp")
 
 
 def _resolve_ytdlp():
@@ -144,53 +74,6 @@ def _impersonate_ytdlp() -> list:
     return [*YTDLP, "--no-playlist", "--impersonate", "chrome"]
 
 
-def _run_ytdlp_progress(cmd: list, job: dict | None = None, timeout: int = 300) -> tuple[int, str]:
-    """Run yt-dlp, streaming download progress (%) into `job['progress']`.
-
-    Returns (returncode, stderr). Adds `--newline --progress` so progress lines are
-    emitted even when stdout is not a TTY."""
-    # Insert progress flags before the trailing URL (the last argv token).
-    if cmd and cmd[-1].startswith("http"):
-        cmd = cmd[:-1] + ["--newline", "--progress", cmd[-1]]
-    else:
-        cmd = [*cmd, "--newline", "--progress"]
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-    except OSError as e:
-        return 2, str(e)
-    out_lines: list[str] = []
-    err_lines: list[str] = []
-
-    def _read(stream, sink):
-        try:
-            for line in iter(stream.readline, ""):
-                sink.append(line)
-        finally:
-            stream.close()
-
-    t_out = threading.Thread(target=_read, args=(proc.stdout, out_lines), daemon=True)
-    t_err = threading.Thread(target=_read, args=(proc.stderr, err_lines), daemon=True)
-    t_out.start()
-    t_err.start()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        return 1, "yt-dlp timed out"
-    t_out.join(timeout=2)
-    t_err.join(timeout=2)
-    if job is not None and job.get("status") != "error":
-        for line in out_lines:
-            m = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
-            if m:
-                try:
-                    job["progress"] = int(float(m.group(1)))
-                except ValueError:
-                    pass
-    return proc.returncode, "".join(err_lines)
-
-
 def _tiktok_fetch_info(url: str) -> dict:
     """Return TikTok metadata via yt-dlp + Chrome impersonation."""
     last_error = ""
@@ -208,7 +91,14 @@ def _tiktok_fetch_info(url: str) -> dict:
                 return {"error": f"Could not parse video info: {e}"}
             formats = _pick_video_formats(info.get("formats", []))
             if not formats:
-                formats = [{"id": "all", "label": "Video", "height": None}]
+                formats = [{
+                    "id": "all",
+                    "label": "Video",
+                    "height": None,
+                    "vcodec": "",
+                    "combined": True,
+                    "ext": "mp4",
+                }]
             return {
                 "title": info.get("title") or info.get("fulltitle") or "TikTok video",
                 "thumbnail": info.get("thumbnail") or "",
@@ -223,47 +113,6 @@ def _tiktok_fetch_info(url: str) -> dict:
     if "impersonate" in last_error.lower() or "curl_cffi" in last_error.lower():
         last_error += " (install curl-cffi for TikTok: pip install curl-cffi)"
     return {"error": last_error}
-
-
-def _tiktok_download(job, url: str, job_id: str, format_choice: str, format_id) -> bool:
-    """Download a TikTok video via yt-dlp + Chrome impersonation, retrying the
-    intermittent anti-bot challenge. Reports progress into `job['progress']`."""
-    out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
-    last_error = ""
-    for attempt in range(5):
-        job["progress"] = 0
-        cmd = [*_impersonate_ytdlp(), "-o", out_template]
-        if format_choice == "audio":
-            cmd += ["-x", "--audio-format", "mp3"]
-        else:
-            cmd += ["-f", _mp4_format_string(format_id), "--merge-output-format", "mp4"]
-        cmd.append(url)
-        returncode, stderr = _run_ytdlp_progress(cmd, job)
-        if returncode == 0:
-            candidates = [
-                f for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"*{job_id}*"))
-                if os.path.isfile(f) and not f.endswith(_temp_suffixes())
-            ]
-            if not candidates:
-                last_error = "Download completed but no usable file was found"
-                continue
-            target = [f for f in candidates if f.endswith(".mp3")] if format_choice == "audio" \
-                else [f for f in candidates if f.endswith(".mp4")]
-            chosen = target[0] if target else max(candidates, key=os.path.getsize)
-            job["file"] = chosen
-            for f in candidates:
-                if f != chosen and os.path.isfile(f):
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
-            return True
-        last_error = _ytdlp_error(stderr)
-        time.sleep(1.5)
-    job["_browser_err"] = last_error or "Download failed"
-    if "impersonate" in last_error.lower() or "curl_cffi" in last_error.lower():
-        job["_browser_err"] += " (install curl-cffi for TikTok: pip install curl-cffi)"
-    return False
 
 
 def _ytdlp_error(stderr: str) -> str:
@@ -333,6 +182,24 @@ def _format_tbr(fmt: dict) -> float:
     return fmt.get("tbr") or fmt.get("vbr") or 0
 
 
+def _picked_format(fmt: dict, label: str, height) -> dict:
+    """Format entry the UI sends back to /api/stream."""
+    ext = fmt.get("ext") or fmt.get("video_ext") or "mp4"
+    combined = fmt.get("acodec") not in (None, "none") or _is_unknown_video_metadata(fmt)
+    entry = {
+        "id": fmt["format_id"],
+        "label": label,
+        "height": height,
+        "vcodec": fmt.get("vcodec") or "",
+        "combined": combined,
+        "ext": ext,
+    }
+    size = fmt.get("filesize")
+    if isinstance(size, int) and size > 0:
+        entry["size"] = size
+    return entry
+
+
 def _pick_video_formats(formats: list) -> list:
     """WhatsApp MP4 picker: H.264 first; unknown-metadata fallback; VP9/HEVC only if no H.264."""
     by_height: dict[int, list] = {}
@@ -356,18 +223,10 @@ def _pick_video_formats(formats: list) -> list:
             if not unknown_fmts:
                 continue
             best = max(unknown_fmts, key=_format_tbr)
-        picked.append({
-            "id": best["format_id"],
-            "label": f"{height}p",
-            "height": height,
-        })
+        picked.append(_picked_format(best, f"{height}p", height))
 
     for fmt in unknown_no_height:
-        picked.append({
-            "id": fmt["format_id"],
-            "label": "Original",
-            "height": 0,
-        })
+        picked.append(_picked_format(fmt, "Original", 0))
 
     if not any(_is_h264(f) for f in formats):
         picked_heights = {p["height"] for p in picked if p["height"]}
@@ -378,136 +237,10 @@ def _pick_video_formats(formats: list) -> list:
                 fallback_by_height.setdefault(height, []).append(fmt)
         for height, fmts in fallback_by_height.items():
             best = max(fmts, key=_format_tbr)
-            picked.append({
-                "id": best["format_id"],
-                "label": f"{height}p",
-                "height": height,
-            })
+            picked.append(_picked_format(best, f"{height}p", height))
 
     picked.sort(key=lambda x: x["height"], reverse=True)
     return picked
-
-
-def _mp4_format_string(format_id=None) -> str:
-    """Build yt-dlp format string with grouped video+audio pairs before combined fallback."""
-    audio_group = f"({AAC_AUDIO_SELECTOR})"
-    if format_id:
-        return f"{format_id}+{audio_group}/bestvideo+bestaudio/best"
-    return f"({H264_VIDEO_SELECTOR})+{audio_group}/bestvideo+bestaudio/best"
-
-
-def _ffprobe_streams(path: str) -> list:
-    ffprobe = shutil.which("ffprobe")
-    if not ffprobe:
-        return []
-    result = subprocess.run(
-        [
-            ffprobe,
-            "-hide_banner",
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,codec_name,codec_tag_string,pix_fmt,profile",
-            "-of",
-            "json",
-            path,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if result.returncode != 0:
-        return []
-    try:
-        return json.loads(result.stdout).get("streams", [])
-    except json.JSONDecodeError:
-        return []
-
-
-def _is_whatsapp_compatible_video(path: str) -> bool:
-    """True when file is H.264 + yuv420p + AAC-LC (WhatsApp-friendly)."""
-    streams = _ffprobe_streams(path)
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
-    if not video or not audio:
-        return False
-
-    vcodec = (video.get("codec_name") or "").lower()
-    vtag = (video.get("codec_tag_string") or "").lower()
-    pix = (video.get("pix_fmt") or "").lower()
-    acodec = (audio.get("codec_name") or "").lower()
-    aprofile = (audio.get("profile") or "").upper()
-
-    if vcodec != "h264" and "avc" not in vtag:
-        return False
-    if pix != "yuv420p":
-        return False
-    if acodec != "aac":
-        return False
-    if "HE-AAC" in aprofile:
-        return False
-    return True
-
-
-def _transcode_for_whatsapp(path: str, job: dict | None = None) -> tuple[bool, str | None]:
-    """Re-encode to H.264 Main + AAC-LC; atomic replace. Original kept on failure.
-
-    When `job` is given its `phase` is set to "Converting" so the UI can show
-    activity (ffmpeg's own out_time is misleading, so no fake percentage)."""
-    if job is not None:
-        job["phase"] = "Converting"
-        job["progress"] = None
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        return False, "ffmpeg not found — cannot convert video for WhatsApp compatibility"
-
-    tmp_path = path + ".whatsapp.mp4"
-    cmd = [
-        ffmpeg,
-        "-y",
-        "-i",
-        path,
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-profile:v",
-        "main",
-        "-c:a",
-        "aac",
-        "-profile:a",
-        "aac_low",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-        tmp_path,
-    ]
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
-        if result.returncode != 0:
-            if os.path.isfile(tmp_path):
-                os.remove(tmp_path)
-            detail = (result.stderr or "").strip().splitlines()[-1] if result.stderr else ""
-            msg = "Video conversion for WhatsApp failed"
-            if detail:
-                msg = f"{msg}: {detail}"
-            return False, msg
-        if not _is_whatsapp_compatible_video(tmp_path):
-            if os.path.isfile(tmp_path):
-                os.remove(tmp_path)
-            if not shutil.which("ffprobe"):
-                return False, "ffprobe not found — cannot verify converted video"
-            return False, "Video conversion for WhatsApp failed — output not compatible"
-        os.replace(tmp_path, path)
-        return True, None
-    except (subprocess.TimeoutExpired, OSError):
-        if os.path.isfile(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        return False, "Video conversion for WhatsApp timed out"
 
 
 def parse_ytdlp_json(stdout):
@@ -526,111 +259,228 @@ def parse_ytdlp_json(stdout):
     raise ValueError("yt-dlp returned no data")
 
 
-def run_download(job_id, url, format_choice, format_id):
-    job = jobs[job_id]
+# --------------------------------------------------------------------------- #
+# Streaming download: bytes go straight from yt-dlp/ffmpeg into the browser's
+# own download manager, so Chrome shows the download and its progress.
+# --------------------------------------------------------------------------- #
 
-    dir_ok, dir_detail = _ensure_download_dir()
-    if not dir_ok:
-        job["status"] = "error"
-        job["error"] = dir_detail
-        return
+def _safe_filename(title: str, ext: str) -> str:
+    safe = "".join(c for c in (title or "") if c not in r'\/:*?"<>|').strip()[:100].strip()
+    return f"{safe}{ext}" if safe else f"reclip{ext}"
 
-    # TikTok: yt-dlp + Chrome impersonation solves the anti-bot challenge; runs
-    # as a background job (never blocks the UI) and reports live progress.
-    if _is_tiktok(url):
-        job["status"] = "downloading"
-        job["phase"] = "Downloading"
-        job["progress"] = 0
-        ok = _tiktok_download(job, url, job_id, format_choice, format_id)
-        if not ok:
-            job["status"] = "error"
-            job["error"] = job.get("_browser_err") or "Download failed"
-            return
-        chosen = job["file"]
-        ext = os.path.splitext(chosen)[1]
-        title = job.get("title", "").strip()
-        if title:
-            safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:100].strip()
-            job["filename"] = f"{safe_title}{ext}" if safe_title else os.path.basename(chosen)
-        else:
-            job["filename"] = os.path.basename(chosen)
-        if format_choice != "audio" and chosen.endswith(".mp4") and _transcode_enabled():
-            if not _is_whatsapp_compatible_video(chosen):
-                ok, transcode_err = _transcode_for_whatsapp(chosen, job)
-                if not ok:
-                    job["warning"] = transcode_err or "Could not convert video for WhatsApp compatibility"
-        job["phase"] = None
-        job["progress"] = None
-        job["status"] = "done"
-        return
 
-    out_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
+def _clean_ext(ext: str | None, default: str = "mp4") -> str:
+    ext = (ext or "").strip().lower().lstrip(".")
+    return ext if re.fullmatch(r"[a-z0-9]{2,5}", ext) else default
 
-    cmd = [*YTDLP, "--no-playlist", "-o", out_template]
+
+def _stream_plan(url, format_choice, format_id, combined, vcodec, title, ext) -> dict:
+    """Build the process plan for one browser download.
+
+    - video, video-only format: yt-dlp video pipe + yt-dlp audio pipe -> ffmpeg
+      (streaming fragmented MP4, H.264/AAC) -> browser
+    - video, combined (progressive) format: yt-dlp bytes stream as-is
+    - audio: yt-dlp audio pipe -> ffmpeg (MP3) -> browser
+    """
+    base = _impersonate_ytdlp() if _is_tiktok(url) else [*YTDLP, "--no-playlist"]
 
     if format_choice == "audio":
-        cmd += ["-x", "--audio-format", "mp3"]
+        return {
+            "ytdlp": [*base, "-f", AAC_AUDIO_SELECTOR, "-o", "-", url],
+            "ytdlp_audio": None,
+            "ffmpeg": [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0", "-vn", "-c:a", "libmp3lame", "-b:a", "192k",
+                "-f", "mp3", "pipe:1",
+            ],
+            "content_type": "audio/mpeg",
+            "filename": _safe_filename(title, ".mp3"),
+        }
+
+    fmt = (format_id or "").strip()
+    if fmt == "all":
+        fmt = ""
+
+    if combined:
+        ext_clean = _clean_ext(ext, "mp4")
+        content_type = {
+            "webm": "video/webm",
+            "mkv": "video/x-matroska",
+            "mov": "video/quicktime",
+        }.get(ext_clean, "video/mp4")
+        return {
+            "ytdlp": [*base, "-f", fmt or BEST_COMBINED_SELECTOR, "-o", "-", url],
+            "ytdlp_audio": None,
+            "ffmpeg": None,
+            "content_type": content_type,
+            "filename": _safe_filename(title, f".{ext_clean}"),
+        }
+
+    vcodec_l = (vcodec or "").lower()
+    if _transcode_enabled() and vcodec_l and not (vcodec_l.startswith("avc1") or "h264" in vcodec_l):
+        video_args = [
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-profile:v", "main",
+        ]
     else:
-        cmd += ["-f", _mp4_format_string(format_id), "--merge-output-format", "mp4"]
+        video_args = ["-c:v", "copy"]
 
-    cmd.append(url)
+    return {
+        "ytdlp": [*base, "-f", fmt or H264_VIDEO_SELECTOR, "-o", "-", url],
+        "ytdlp_audio": [*base, "-f", AAC_AUDIO_SELECTOR, "-o", "-", url],
+        "ffmpeg": [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-i", "pipe:IN_VIDEO", "-i", "pipe:IN_AUDIO",
+            *video_args,
+            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", "128k",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4", "pipe:1",
+        ],
+        "content_type": "video/mp4",
+        "filename": _safe_filename(title, ".mp4"),
+    }
 
-    job["phase"] = "Downloading"
-    job["progress"] = 0
-    returncode, stderr = _run_ytdlp_progress(cmd, job)
-    if returncode != 0:
-        job["status"] = "error"
-        job["error"] = _info_error(stderr, url)
-        return
 
-    # Discover the produced file(s), ignoring yt-dlp temp/partial leftovers.
-    candidates = [
-        f for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"*{job_id}*"))
-        if os.path.isfile(f) and not f.endswith(_temp_suffixes())
-    ]
-    if not candidates:
-        job["status"] = "error"
-        job["error"] = "Download completed but no usable file was found"
-        return
+class _Pipeline:
+    """Running producer processes and their pipes for one stream."""
 
-    if format_choice == "audio":
-        target = [f for f in candidates if f.endswith(".mp3")]
-        chosen = target[0] if target else max(candidates, key=os.path.getsize)
-    else:
-        target = [f for f in candidates if f.endswith(".mp4")]
-        chosen = target[0] if target else max(candidates, key=os.path.getsize)
+    def __init__(self):
+        self.procs = []
+        self.err_files = []
+        self.stdout = None
+        self.fd = None
 
-    # Record the file before the optional transcode so media is never lost
-    # or blocked by a later failure.
-    job["file"] = chosen
-    ext = os.path.splitext(chosen)[1]
-    title = job.get("title", "").strip()
-    if title:
-        safe_title = "".join(c for c in title if c not in r'\/:*?"<>|').strip()[:100].strip()
-        job["filename"] = f"{safe_title}{ext}" if safe_title else os.path.basename(chosen)
-    else:
-        job["filename"] = os.path.basename(chosen)
-
-    # Clean up every file produced for this job (keeps only `chosen`, and
-    # also removes yt-dlp temp/partial leftovers).
-    for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"*{job_id}*")):
-        if f != chosen and os.path.isfile(f):
+    def close(self):
+        for p in self.procs:
+            if p.poll() is None:
+                try:
+                    p.terminate()
+                except OSError:
+                    pass
+        deadline = time.time() + 2
+        for p in self.procs:
             try:
-                os.remove(f)
+                p.wait(timeout=max(0.05, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+        if self.stdout is not None:
+            try:
+                self.stdout.close()
             except OSError:
                 pass
+            self.stdout = None
+        for f in self.err_files:
+            try:
+                f.close()
+            except OSError:
+                pass
+        self.err_files = []
 
-    # Optional WhatsApp-compatible re-encode. Never blocks: on failure we
-    # keep the original file and surface a warning instead.
-    if format_choice != "audio" and chosen.endswith(".mp4") and _transcode_enabled():
-        if not _is_whatsapp_compatible_video(chosen):
-            ok, transcode_err = _transcode_for_whatsapp(chosen, job)
-            if not ok:
-                job["warning"] = transcode_err or "Could not convert video for WhatsApp compatibility"
 
-    job["phase"] = None
-    job["progress"] = None
-    job["status"] = "done"
+def _start_pipeline(plan: dict) -> _Pipeline:
+    pipe = _Pipeline()
+
+    def err_tmp():
+        f = tempfile.TemporaryFile()
+        pipe.err_files.append(f)
+        return f
+
+    if plan["ffmpeg"] is None:
+        yt = subprocess.Popen(
+            plan["ytdlp"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        )
+        pipe.procs.append(yt)
+        pipe.stdout = yt.stdout
+        pipe.fd = yt.stdout.fileno()
+        return pipe
+
+    if plan["ytdlp_audio"] is None:
+        # One producer feeding ffmpeg on stdin.
+        yt = subprocess.Popen(
+            plan["ytdlp"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        )
+        pipe.procs.append(yt)
+        ff = subprocess.Popen(
+            plan["ffmpeg"], stdin=yt.stdout,
+            stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+        )
+        pipe.procs.append(ff)
+        try:
+            yt.stdout.close()
+        except OSError:
+            pass
+        pipe.stdout = ff.stdout
+        pipe.fd = ff.stdout.fileno()
+        return pipe
+
+    # Two producers (video + audio) feeding one ffmpeg process.
+    v = subprocess.Popen(
+        plan["ytdlp"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+    )
+    pipe.procs.append(v)
+    a = subprocess.Popen(
+        plan["ytdlp_audio"], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=err_tmp(), bufsize=0,
+    )
+    pipe.procs.append(a)
+    vfd = v.stdout.fileno()
+    afd = a.stdout.fileno()
+    cmd = [
+        f"pipe:{vfd}" if tok == "pipe:IN_VIDEO" else
+        f"pipe:{afd}" if tok == "pipe:IN_AUDIO" else tok
+        for tok in plan["ffmpeg"]
+    ]
+    ff = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=err_tmp(), bufsize=0, pass_fds=(vfd, afd),
+    )
+    pipe.procs.append(ff)
+    try:
+        v.stdout.close()
+    except OSError:
+        pass
+    try:
+        a.stdout.close()
+    except OSError:
+        pass
+    pipe.stdout = ff.stdout
+    pipe.fd = ff.stdout.fileno()
+    return pipe
+
+
+def _pipeline_error(pipe: _Pipeline, url: str) -> str:
+    """Pick the most useful error message from the pipeline's stderr files."""
+    texts = []
+    for f in pipe.err_files:
+        try:
+            f.seek(0)
+            text = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if text.strip():
+            texts.append(text)
+    for text in texts:
+        if "ERROR:" in text:
+            return _info_error(text, url)
+    for text in texts:
+        lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+        if lines:
+            return lines[-1]
+    return "Download failed"
+
+
+def _read_first_chunk(pipe: _Pipeline, timeout: int):
+    """Block until the first media chunk arrives or the timeout expires."""
+    ready, _, _ = select.select([pipe.fd], [], [], timeout)
+    if not ready:
+        return None
+    return os.read(pipe.fd, 65536)
 
 
 @app.route("/")
@@ -697,66 +547,79 @@ def get_playlist_info():
         return jsonify({"error": str(e)}), 400
 
 
-@app.route("/api/download", methods=["POST"])
-def start_download():
-    data = request.json
-    url = data.get("url", "").strip()
-    format_choice = data.get("format", "video")
-    format_id = data.get("format_id")
-    title = data.get("title", "")
+@app.route("/api/stream")
+def stream_download():
+    """Stream one media file directly to the browser as an attachment.
 
-    if not url:
+    The browser's download manager owns the transfer from the first byte, so
+    the page is free and Chrome shows the download progress itself.
+    """
+    url = (request.args.get("url") or "").strip()
+    if not url.startswith(("http://", "https://")):
         return jsonify({"error": "No URL provided"}), 400
 
-    dir_ok, dir_detail = _ensure_download_dir()
-    if not dir_ok:
-        return jsonify({"error": dir_detail}), 500
+    plan = _stream_plan(
+        url,
+        request.args.get("format", "video"),
+        request.args.get("format_id", ""),
+        request.args.get("combined") == "1",
+        request.args.get("vcodec", ""),
+        request.args.get("title", ""),
+        request.args.get("ext", ""),
+    )
 
-    job_id = uuid.uuid4().hex[:10]
-    jobs[job_id] = {"status": "downloading", "url": url, "title": title}
+    attempts = 5 if _is_tiktok(url) else 1
+    pipe = None
+    first_chunk = None
+    last_error = "Download failed"
+    for attempt in range(attempts):
+        pipe = _start_pipeline(plan)
+        chunk = _read_first_chunk(pipe, FIRST_BYTE_TIMEOUT)
+        if chunk:
+            first_chunk = chunk
+            break
+        last_error = _pipeline_error(pipe, url)
+        pipe.close()
+        pipe = None
+        if attempt + 1 < attempts:
+            time.sleep(1.5)
 
-    thread = threading.Thread(target=run_download, args=(job_id, url, format_choice, format_id))
-    thread.daemon = True
-    thread.start()
+    if first_chunk is None:
+        return jsonify({"error": last_error}), 502
 
-    return jsonify({"job_id": job_id})
+    def generate():
+        try:
+            yield first_chunk
+            while True:
+                buf = os.read(pipe.fd, 65536)
+                if not buf:
+                    break
+                yield buf
+        finally:
+            pipe.close()
 
+    filename = plan["filename"]
+    base, ext = os.path.splitext(filename)
+    ascii_base = base.encode("ascii", "ignore").decode().replace('"', "").strip()
+    ascii_name = f"{ascii_base}{ext}" if ascii_base else f"reclip{ext}"
+    headers = {
+        "Content-Type": plan["content_type"],
+        "Content-Disposition": (
+            f'attachment; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename)}"
+        ),
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    size = (request.args.get("size") or "").strip()
+    if plan["ffmpeg"] is None and size.isdigit() and int(size) > 0:
+        headers["Content-Length"] = size
 
-@app.route("/api/status/<job_id>")
-def check_status(job_id):
-    job = jobs.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found"}), 404
-    return jsonify({
-        "status": job["status"],
-        "error": job.get("error"),
-        "warning": job.get("warning"),
-        "filename": job.get("filename"),
-        "path": job.get("file"),
-        "phase": job.get("phase"),
-        "progress": job.get("progress"),
-    })
-
-
-@app.route("/api/file/<job_id>")
-def download_file(job_id):
-    job = jobs.get(job_id)
-    if not job or job["status"] != "done":
-        return jsonify({"error": "File not ready"}), 404
-    path = job.get("file")
-    if not path or not os.path.isfile(path):
-        return jsonify({"error": "File no longer exists on disk"}), 404
-    # Defense in depth: only serve files that live inside the download folder.
-    real = os.path.realpath(path)
-    if not real.startswith(os.path.realpath(DOWNLOAD_DIR) + os.sep):
-        return jsonify({"error": "Invalid file path"}), 400
-    return send_file(real, as_attachment=True, download_name=job["filename"])
+    return Response(generate(), headers=headers, direct_passthrough=True)
 
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8899))
     host = os.environ.get("HOST", "127.0.0.1")
-    # A single threaded (default) server blocks every request while one slow
-    # request (e.g. a TikTok info fetch, a browser download or a transcode) is
-    # in flight — that's the "it just sits there" bug. Serve concurrently.
+    # Each download stream holds its request open; serve requests concurrently.
     app.run(host=host, port=port, threaded=True)
