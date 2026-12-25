@@ -43,7 +43,7 @@ if [ ! -d "venv" ]; then
     echo "Setting up virtual environment..."
     python3 -m venv venv
     venv/bin/pip install -q --upgrade pip
-    venv/bin/pip install -q flask yt-dlp curl-cffi
+    venv/bin/pip install -q flask "yt-dlp[default]" curl-cffi
 else
     # Make sure required deps are present (idempotent, fast when already there).
     venv/bin/python -m pip install -q curl-cffi 2>/dev/null || venv/bin/pip install -q curl-cffi
@@ -53,7 +53,7 @@ fi
 # frequently, and the usual fix is simply updating yt-dlp. Skip with RECLIP_NO_UPDATE=1.
 if [ -z "$RECLIP_NO_UPDATE" ]; then
     echo "Updating yt-dlp..."
-    venv/bin/pip install -q -U yt-dlp || echo "  (couldn't update yt-dlp — continuing with the installed version)"
+    venv/bin/pip install -q -U "yt-dlp[default]" || echo "  (couldn't update yt-dlp — continuing with the installed version)"
 fi
 
 PORT="${PORT:-8899}"

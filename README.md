@@ -87,6 +87,8 @@ directly into the browser's own download, which writes the file to your browser'
 TikTok blocks plain HTTP downloads (`403 Access Denied`) and even yt-dlp's bare extractor (`Unable to extract universal data`). ReClip uses **yt-dlp with Chrome impersonation** (`--impersonate chrome`, backed by `curl-cffi`), which makes yt-dlp mimic a real Chrome TLS fingerprint and solve TikTok's anti-bot JS challenge itself — no browser window is spawned. Because the challenge is intermittent, ReClip retries a few times before giving up.
 
 > Install `curl-cffi` for TikTok support: `pip install curl-cffi`. `./reclip.sh` does this automatically.
+>
+> YouTube downloads need the `yt-dlp[default]` extra (`yt-dlp-ejs`). Without the EJS solver, yt-dlp cannot solve YouTube's `n` challenge and the download fails with `HTTP Error 403`. `./reclip.sh` installs it automatically.
 
 ## Stack
 
@@ -94,7 +96,7 @@ TikTok blocks plain HTTP downloads (`403 Access Denied`) and even yt-dlp's bare 
 - **Frontend:** Vanilla HTML/CSS/JS (single file, no build step)
 - **Download engine:** [yt-dlp](https://github.com/yt-dlp/yt-dlp) + [ffmpeg](https://ffmpeg.org/) streamed through HTTP to the browser
 - **TikTok:** yt-dlp + `--impersonate chrome` (via [curl-cffi](https://github.com/lexiforest/curl_cffi))
-- **Dependencies:** 3 (Flask, yt-dlp, curl-cffi)
+- **Dependencies:** 3 (Flask, `yt-dlp[default]`, curl-cffi). The `default` extra ships `yt-dlp-ejs`, the YouTube JS challenge solver; without it YouTube formats return HTTP 403.
 
 ## Disclaimer
 
