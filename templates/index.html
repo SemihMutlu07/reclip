@@ -706,10 +706,16 @@
       renderCard(idx);
     }
 
-    function dlAll() {
-      cardData.forEach((c, i) => {
-        if (c.status === 'ready' && c.state !== 'starting') dlCard(i);
-      });
+    async function dlAll() {
+      for (let i = 0; i < cardData.length; i++) {
+        const c = cardData[i];
+        if (c.status === 'ready' && c.state !== 'starting' && c.state !== 'started') {
+          await dlCard(i);
+          if (cardData[i].state === 'started') {
+            await new Promise(r => setTimeout(r, 400));
+          }
+        }
+      }
     }
   </script>
 </body>

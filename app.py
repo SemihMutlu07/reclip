@@ -16,11 +16,20 @@ from flask import Flask, Response, jsonify, render_template, request
 app = Flask(__name__)
 
 # Prefer H.264 + AAC so the merged MP4 plays everywhere (WhatsApp, iOS).
+# Prefer direct progressive/DASH HTTPS over HLS (m3u8) to avoid fragment churn,
+# slow startup, and mid-stream truncation.
 H264_VIDEO_SELECTOR = (
+    "bestvideo[vcodec^=avc1][ext=mp4][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/"
     "bestvideo[vcodec^=avc1][ext=mp4]/bestvideo[vcodec^=avc1]/bestvideo[ext=mp4]/bestvideo"
 )
-AAC_AUDIO_SELECTOR = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
+AAC_AUDIO_SELECTOR = (
+    "bestaudio[ext=m4a][format_note*=original][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/"
+    "bestaudio[ext=m4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/"
+    "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio"
+)
 BEST_COMBINED_SELECTOR = "best[vcodec^=avc1][ext=mp4]/best[vcodec^=avc1]/best[ext=mp4]/best"
+
+_FRAGMENTED_PROTOCOLS = {"m3u8", "m3u8_native", "http_dash_segments"}
 
 INSTAGRAM_PHOTO_CAROUSEL_ERROR = (
     "ReClip and yt-dlp do not yet support image-only Instagram carousel media."
@@ -184,6 +193,15 @@ def _format_tbr(fmt: dict) -> float:
     return fmt.get("tbr") or fmt.get("vbr") or 0
 
 
+def _is_direct_http(fmt: dict) -> bool:
+    proto = (fmt.get("protocol") or "").strip().lower()
+    return proto not in _FRAGMENTED_PROTOCOLS
+
+
+def _format_rank(fmt: dict) -> tuple[bool, float]:
+    return (_is_direct_http(fmt), _format_tbr(fmt))
+
+
 def _picked_format(fmt: dict, label: str, height) -> dict:
     """Format entry the UI sends back to /api/stream."""
     ext = fmt.get("ext") or fmt.get("video_ext") or "mp4"
@@ -219,12 +237,12 @@ def _pick_video_formats(formats: list) -> list:
     for height, fmts in by_height.items():
         h264_fmts = [f for f in fmts if _is_h264(f)]
         if h264_fmts:
-            best = max(h264_fmts, key=_format_tbr)
+            best = max(h264_fmts, key=_format_rank)
         else:
             unknown_fmts = [f for f in fmts if _is_unknown_video_metadata(f)]
             if not unknown_fmts:
                 continue
-            best = max(unknown_fmts, key=_format_tbr)
+            best = max(unknown_fmts, key=_format_rank)
         picked.append(_picked_format(best, f"{height}p", height))
 
     for fmt in unknown_no_height:
@@ -238,7 +256,7 @@ def _pick_video_formats(formats: list) -> list:
             if height and height not in picked_heights and _is_video_only_format(fmt):
                 fallback_by_height.setdefault(height, []).append(fmt)
         for height, fmts in fallback_by_height.items():
-            best = max(fmts, key=_format_tbr)
+            best = max(fmts, key=_format_rank)
             picked.append(_picked_format(best, f"{height}p", height))
 
     picked.sort(key=lambda x: x["height"], reverse=True)
@@ -285,6 +303,7 @@ def _stream_plan(url, format_choice, format_id, combined, vcodec, title, ext) ->
     - audio: yt-dlp audio pipe -> ffmpeg (MP3) -> browser
     """
     base = _impersonate_ytdlp() if _is_tiktok(url) else [*YTDLP, "--no-playlist"]
+    base = [*base, "--retries", "10", "--fragment-retries", "10"]
 
     if format_choice == "audio":
         return {

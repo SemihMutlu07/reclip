@@ -51,7 +51,7 @@ fi
 
 # Keep yt-dlp fresh — sites (Instagram, Facebook, etc.) break its extractors
 # frequently, and the usual fix is simply updating yt-dlp. Skip with RECLIP_NO_UPDATE=1.
-if [ -z "$RECLIP_NO_UPDATE" ]; then
+if [ -z "${RECLIP_NO_UPDATE:-}" ]; then
     echo "Updating yt-dlp..."
     venv/bin/pip install -q -U "yt-dlp[default]" || echo "  (couldn't update yt-dlp — continuing with the installed version)"
 fi
@@ -62,6 +62,14 @@ export PORT
 echo ""
 echo "  ReClip is running at http://localhost:$PORT"
 echo ""
+
+if venv/bin/python -c "import socket, sys; s=socket.socket(); s.settimeout(0.5); sys.exit(0 if s.connect_ex(('127.0.0.1', int('$PORT'))) == 0 else 1)" 2>/dev/null; then
+    echo "  ReClip is already running at http://localhost:$PORT"
+    if [ "${RECLIP_OPEN_BROWSER:-1}" = "1" ] && command -v xdg-open &> /dev/null; then
+        xdg-open "http://localhost:$PORT" >/dev/null 2>&1 || true
+    fi
+    exit 0
+fi
 
 if [ "${RECLIP_OPEN_BROWSER:-1}" = "1" ] && command -v xdg-open &> /dev/null; then
     (

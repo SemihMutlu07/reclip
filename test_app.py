@@ -86,6 +86,16 @@ class FormatSelectionTests(unittest.TestCase):
         self.assertTrue(picked["18"]["combined"])
         self.assertEqual(picked["18"]["size"], 123456)
 
+    def test_pick_video_formats_prefers_direct_https_over_m3u8_at_same_height(self):
+        formats = [
+            {"format_id": "312", "height": 1080, "vcodec": "avc1.64002A", "acodec": "none", "ext": "mp4", "protocol": "m3u8_native", "tbr": 3550},
+            {"format_id": "299", "height": 1080, "vcodec": "avc1.64002A", "acodec": "none", "ext": "mp4", "protocol": "https", "tbr": 2816, "filesize": 203058347},
+        ]
+        picked = reclip_app._pick_video_formats(formats)
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0]["id"], "299")
+        self.assertEqual(picked[0]["size"], 203058347)
+
 
 class StreamPlanTests(unittest.TestCase):
     def test_audio_plan_streams_mp3_through_ffmpeg(self):
@@ -153,6 +163,17 @@ class StreamPlanTests(unittest.TestCase):
         )
         self.assertEqual(reclip_app._safe_filename("   ", ".mp3"), "reclip.mp3")
         self.assertEqual(len(reclip_app._safe_filename("x" * 300, ".mp4")), 104)
+
+    def test_audio_selector_prefers_original_audio(self):
+        self.assertIn("format_note*=original", reclip_app.AAC_AUDIO_SELECTOR)
+
+    def test_stream_plan_includes_retry_flags(self):
+        plan = reclip_app._stream_plan(
+            "https://example.com/v", "video", "299", False, "avc1.64002A", "Clip", "mp4",
+        )
+        for cmd in (plan["ytdlp"], plan["ytdlp_audio"]):
+            self.assertIn("--retries", cmd)
+            self.assertIn("--fragment-retries", cmd)
 
 
 class PrepareAndStreamTests(unittest.TestCase):
