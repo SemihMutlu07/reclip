@@ -259,16 +259,24 @@
     }
     .card-dl-btn:hover { background: #2d2d2a; }
     .card-dl-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-    .card-dl-btn.done { background: var(--success); color: #fff; }
-    .card-dl-btn.error { background: var(--error); color: #fff; }
 
     .card-status {
       font-size: 0.68rem;
       color: var(--muted);
     }
-    .card-status.downloading { color: var(--accent); }
     .card-status.done { color: var(--success); }
     .card-status.error { color: var(--error); }
+
+    .spin {
+      display: inline-block;
+      width: 10px; height: 10px;
+      border: 2px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.6s linear infinite;
+      vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
 
     .q-chip {
       padding: 4px 10px;
@@ -342,17 +350,6 @@
     }
     .dl-all-btn:hover { background: #2d2d2a; }
     .dl-all-btn:disabled { opacity: 0.4; cursor: not-allowed; }
-
-    .spin {
-      display: inline-block;
-      width: 10px; height: 10px;
-      border: 2px solid currentColor;
-      border-right-color: transparent;
-      border-radius: 50%;
-      animation: spin 0.6s linear infinite;
-      vertical-align: middle;
-    }
-    @keyframes spin { to { transform: rotate(360deg); } }
 
     .footer {
       margin-top: 48px;
@@ -444,6 +441,8 @@
       if (err.includes('geo')) return 'Video not available in your region';
       if (err.includes('timed out') || err.includes('Timed out')) return 'Request timed out — try again';
       if (err.includes('network') || err.includes('Network')) return 'Network error — check your connection';
+      if (err.includes('photo carousel')) return 'Instagram photo carousel — image download is not supported';
+      if (err.includes('No video formats found')) return 'No video found — this post may be photos only';
       return err.length > 80 ? err.slice(0, 80) + '...' : err;
     }
 
@@ -582,12 +581,14 @@
 
       let actionHtml = '';
       if (c.status === 'ready') {
-        actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
-      } else if (c.status === 'downloading') {
-        actionHtml = `<span class="card-status downloading"><span class="spin"></span> Downloading...</span>`;
-      } else if (c.status === 'done') {
-        actionHtml = `<button class="card-dl-btn done" onclick="saveCard(${idx})">Save</button>
-          <span class="card-status done">${esc(c.filename || '')}</span>`;
+        if (c.state === 'starting') {
+          actionHtml = `<button class="card-dl-btn" disabled><span class="spin"></span> Starting…</button>`;
+        } else if (c.state === 'started') {
+          actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download again</button>${qualityChips}
+            <span class="card-status done">✓ In Chrome downloads</span>`;
+        } else {
+          actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Download</button>${qualityChips}`;
+        }
       } else if (c.status === 'error') {
         actionHtml = `<button class="card-dl-btn" onclick="dlCard(${idx})">Retry</button>
           <span class="card-status error">${esc(friendlyError(c.error || 'Download failed'))}</span>`;
@@ -615,90 +616,106 @@
     }
 
     function pickFormat(idx, formatId) {
-      cardData[idx].selectedFormatId = formatId;
+      const c = cardData[idx];
+      c.selectedFormatId = formatId;
+      if (c.state === 'started') c.state = 'idle';
       renderCard(idx);
     }
 
+    function selectedFormat(c) {
+      return (c.formats || []).find(f => f.id === c.selectedFormatId) || null;
+    }
+
+    function downloadPayload(idx) {
+      const c = cardData[idx];
+      const f = selectedFormat(c);
+      return {
+        url: c.url,
+        format: currentFormat,
+        format_id: f ? f.id : '',
+        combined: !!(f && f.combined),
+        vcodec: f && f.vcodec ? f.vcodec : '',
+        ext: f && f.ext ? f.ext : '',
+        size: f && f.size ? String(f.size) : '',
+        title: c.title || '',
+      };
+    }
+
+    // Hand a prepared stream to the browser: point a hidden iframe at it and
+    // Chrome's own download manager takes over (progress lives there, the page
+    // stays free). A non-file response (e.g. an expired token) renders in the
+    // iframe and is reported back to the card.
+    function startBrowserDownload(url, onError) {
+      const frame = document.createElement('iframe');
+      frame.style.display = 'none';
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        frame.remove();
+      };
+      frame.onload = () => {
+        try {
+          const txt = (frame.contentDocument?.body?.innerText || '').trim();
+          if (!txt) return; // initial about:blank
+          const data = JSON.parse(txt);
+          if (data.error) onError(data.error);
+        } catch {}
+        cleanup();
+      };
+      document.body.appendChild(frame);
+      frame.src = url;
+      setTimeout(cleanup, 10 * 60 * 1000);
+    }
+
+    // Click -> "Starting…" (button disabled, no duplicate requests) -> server
+    // prepares the stream and answers success or the real error -> browser
+    // download starts -> card shows "✓ In Chrome downloads".
     async function dlCard(idx) {
       const c = cardData[idx];
-      c.status = 'downloading';
+      if (!c || c.state === 'starting') return;
+      c.status = 'ready';
       c.error = null;
+      c.state = 'starting';
       renderCard(idx);
 
+      let data;
       try {
-        const res = await fetch('/api/download', {
+        const res = await fetch('/api/prepare', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            url: c.url,
-            format: currentFormat,
-            format_id: c.selectedFormatId,
-            title: c.title || '',
-          }),
+          body: JSON.stringify(downloadPayload(idx)),
         });
-        const data = await res.json();
-        if (data.error) {
-          c.status = 'error';
-          c.error = data.error;
-          renderCard(idx);
-          return;
-        }
-        c.jobId = data.job_id;
-        pollCard(idx);
+        data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Download failed');
       } catch (err) {
+        c.state = 'idle';
         c.status = 'error';
         c.error = err.message;
         renderCard(idx);
+        return;
       }
-    }
 
-    function pollCard(idx) {
-      const c = cardData[idx];
-      const iv = setInterval(async () => {
-        try {
-          const res = await fetch(`/api/status/${c.jobId}`);
-          const data = await res.json();
-          if (data.status === 'done') {
-            clearInterval(iv);
-            c.status = 'done';
-            c.filename = data.filename;
-            renderCard(idx);
-            saveCard(idx);
-          } else if (data.status === 'error') {
-            clearInterval(iv);
-            c.status = 'error';
-            c.error = data.error;
-            renderCard(idx);
-          }
-        } catch {
-          clearInterval(iv);
-          c.status = 'error';
-          c.error = 'Lost connection to server';
-          renderCard(idx);
-        }
-      }, 1000);
-    }
-
-    function saveCard(idx) {
-      const c = cardData[idx];
-      if (!c.jobId) return;
-      const a = document.createElement('a');
-      a.href = `/api/file/${c.jobId}`;
-      a.download = c.filename || '';
-      a.click();
+      startBrowserDownload(`/api/stream/${data.token}`, (err) => {
+        c.state = 'idle';
+        c.status = 'error';
+        c.error = err;
+        renderCard(idx);
+      });
+      c.state = 'started';
+      renderCard(idx);
     }
 
     async function dlAll() {
-      const btn = document.querySelector('.dl-all-btn');
-      if (btn) { btn.disabled = true; btn.textContent = 'Downloading...'; }
-
       for (let i = 0; i < cardData.length; i++) {
-        if (cardData[i].status === 'ready') {
+        const c = cardData[i];
+        if (c.status === 'ready' && c.state !== 'starting' && c.state !== 'started') {
           await dlCard(i);
+          if (cardData[i].state === 'started') {
+            await new Promise(r => setTimeout(r, 400));
+          }
         }
       }
-
-      if (btn) { btn.disabled = false; btn.textContent = 'Download All'; }
     }
   </script>
 </body>
